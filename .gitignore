@@ -1,0 +1,10 @@
+browser.json
+header_auth.txt
+
+__pycache__/
+*.pyc
+
+*.csv
+
+venv/
+.env
