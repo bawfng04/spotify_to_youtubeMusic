@@ -3,25 +3,44 @@ import time
 import pandas as pd
 from ytmusicapi import YTMusic
 from difflib import SequenceMatcher
+import re
 
-THRESHOLD_TITLE = 0.6
-THRESHOLD_ARTIST = 0.4
-MAX_RESULTS = 10  # Tăng số kết quả search để có nhiều lựa chọn hơn
+THRESHOLD_TITLE = 0.55
+THRESHOLD_ARTIST = 0.35
+MAX_RESULTS = 15
 
 
 def similarity(a, b):
     return SequenceMatcher(None, str(a).lower(), str(b).lower()).ratio()
 
 
-def clean_text(text):
-    return (
-        str(text)
-        .lower()
-        .replace("(official audio)", "")
-        .replace("(official video)", "")
-        .replace("(official music video)", "")
-        .strip()
-    )
+def normalize_artist(artist_str):
+    # Xử lý separator khác nhau giữa Spotify và YTM
+    artist_str = str(artist_str).lower()
+    artist_str = re.sub(r"[;,&]", " ", artist_str)
+    artist_str = re.sub(r"\s+", " ", artist_str).strip()
+    return artist_str
+
+
+def clean_title(text):
+    text = str(text).lower()
+    # Loại bỏ featured artist trong tên bài
+    text = re.sub(r"\(feat\..*?\)", "", text)
+    text = re.sub(r"\(with .*?\)", "", text)
+    text = re.sub(r"\(ft\..*?\)", "", text)
+    # Loại bỏ version info
+    text = re.sub(r"- remix", "", text)
+    text = re.sub(r"- live.*", "", text)
+    text = re.sub(r"\(official.*?\)", "", text)
+    text = re.sub(r"- recorded at.*", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def extract_main_artist(artist_str):
+    # Lấy artist đầu tiên (chính)
+    main = re.split(r"[;,&]", str(artist_str))[0].strip()
+    return main.lower()
 
 
 if not os.path.exists("browser.json"):
@@ -75,11 +94,16 @@ for i, filename in enumerate(files):
             if not s_name or not s_artist:
                 continue
 
+            # Strategy 1: Search với full query
             query = f"{s_name} {s_artist}"
             search_results = yt.search(query, filter="songs", limit=MAX_RESULTS)
 
             best_match_id = None
             best_score = 0
+
+            csv_title_clean = clean_title(s_name)
+            csv_artist_norm = normalize_artist(s_artist)
+            csv_main_artist = extract_main_artist(s_artist)
 
             if search_results:
                 for result in search_results:
@@ -89,11 +113,18 @@ for i, filename in enumerate(files):
                     ytm_artists = " ".join(
                         [a["name"] for a in result.get("artists", [])]
                     )
-                    artist_score = similarity(s_artist, ytm_artists)
+                    ytm_artist_norm = normalize_artist(ytm_artists)
+                    ytm_main_artist = extract_main_artist(ytm_artists)
 
-                    ytm_title = clean_text(result.get("title"))
-                    csv_title = clean_text(s_name)
-                    title_score = similarity(csv_title, ytm_title)
+                    ytm_title_clean = clean_title(result.get("title", ""))
+
+                    # Scoring với nhiều chiến lược
+                    title_score = similarity(csv_title_clean, ytm_title_clean)
+
+                    # Artist matching: check both full và main artist
+                    artist_score_full = similarity(csv_artist_norm, ytm_artist_norm)
+                    artist_score_main = similarity(csv_main_artist, ytm_main_artist)
+                    artist_score = max(artist_score_full, artist_score_main)
 
                     combined_score = (title_score * 0.7) + (artist_score * 0.3)
 
@@ -104,6 +135,22 @@ for i, filename in enumerate(files):
                         if combined_score > best_score:
                             best_score = combined_score
                             best_match_id = result["videoId"]
+
+            # Strategy 2: Nếu không tìm thấy, thử search với main artist only
+            if not best_match_id:
+                query_simple = f"{csv_title_clean} {csv_main_artist}"
+                search_results = yt.search(query_simple, filter="songs", limit=5)
+
+                for result in search_results:
+                    if result.get("resultType") != "song":
+                        continue
+
+                    ytm_title_clean = clean_title(result.get("title", ""))
+                    title_score = similarity(csv_title_clean, ytm_title_clean)
+
+                    if title_score >= 0.7:
+                        best_match_id = result["videoId"]
+                        break
 
             if best_match_id:
                 video_ids.append(best_match_id)
@@ -116,15 +163,19 @@ for i, filename in enumerate(files):
             time.sleep(1)
 
     if video_ids:
-        print(f"   Adding {len(video_ids)} songs...")
-        chunk_size = 50
+        print(f"   Adding {len(video_ids)} songs to playlist...")
+        chunk_size = 20
+
         for k in range(0, len(video_ids), chunk_size):
             chunk = video_ids[k : k + chunk_size]
             try:
-                yt.add_playlist_items(playlist_id, chunk)
-            except Exception as e:
-                print(f"      Add error: {e}")
+                yt.add_playlist_items(playlist_id, chunk, duplicates=True)
+                print(f"      Added batch {k // chunk_size + 1}: {len(chunk)} songs")
                 time.sleep(2)
+            except Exception as e:
+                print(f"     Batch add error: {e}")
+                time.sleep(5)
+
         print(f"   Success: {len(video_ids)}/{len(df)}")
     else:
         print("   No songs added.")
